@@ -1,54 +1,51 @@
-# tests/conftest.py
-import pytest
 import os
 
+import pytest
 
-@pytest.fixture
-def sample_data_path():
-    """Returns the path to the examples data folder."""
-    return os.path.join(os.path.dirname(__file__), "../examples/data/rsEGFP2")
-
-
-# @pytest.fixture
-# def test_config(sample_data_path):
-#     """Provides a config merged with the example data YAML."""
-#     yaml_path = os.path.join(sample_data_path, "conf.yaml")
-#     return get_config(data_yaml=yaml_path)
-
-
-# tests/conftest.py
+_BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 @pytest.fixture
-def data_folder():
-    """Absolute path to the photolyase data folder."""
-    base_path = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    return os.path.join(base_path, "examples", "data", "photolyase")
+def data_dir():
+    """Absolute path to examples/data."""
+    return os.path.join(_BASE, "examples", "data")
 
 
 @pytest.fixture
-def yaml_folder():
-    """Absolute path to the folder containing example YAMLs."""
-    base_path = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    return os.path.join(base_path, "examples", "scripts")
-
-
-# from xtr_estimator.configuration import (
-#     GeneralSettingsj,
-#     MapProcessingSettings,
-#     PlotSettings,
-# )
+def rsegfp2_dir(data_dir):
+    return os.path.join(data_dir, "rsEGFP2")
 
 
 @pytest.fixture
-def test_overrides(tmp_path) -> dict:
-    """Provides a list of overrides to apply on top of the YAML config during tests."""
-    temp_dir = str(tmp_path)
+def photolyase_dir(data_dir):
+    return os.path.join(data_dir, "photolyase")
 
-    return dict(
-        general=dict(
-            high_resolution_limit=5, output_folder=temp_dir, plot_folder=temp_dir
-        ),
-        map_processing=dict(diffmap_type="vanilla"),
-        plot=dict(save_to_file=True, show_plot=False),
-    )
+
+@pytest.fixture
+def typed_ds():
+    """Factory for a tiny in-memory ``rs.DataSet`` with columns of chosen MTZ dtype.
+
+    Usage: ``typed_ds({"F": "F", "PHI": "P", "SIGF": "Q", "I": "J", "Rfree": "I"})``
+    — values are dummy; only the dtype (F/P/Q/J amplitude/phase/stddev/intensity,
+    I = MTZInt) matters for column classification / inference / R-free detection.
+    No HKL index is set (not needed by those code paths).
+    """
+    import numpy as np
+    import reciprocalspaceship as rs
+
+    _MTZ = {
+        "F": rs.StructureFactorAmplitudeDtype,
+        "P": rs.PhaseDtype,
+        "Q": rs.StandardDeviationDtype,
+        "J": rs.IntensityDtype,
+        "I": rs.MTZIntDtype,
+    }
+
+    def _make(cols: dict[str, str], n: int = 6):
+        data = {
+            name: rs.DataSeries(np.arange(1, n + 1), dtype=_MTZ[letter]())
+            for name, letter in cols.items()
+        }
+        return rs.DataSet(data)
+
+    return _make

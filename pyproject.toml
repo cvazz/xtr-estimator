@@ -38,10 +38,10 @@ interactive = [
 ]
 
 [project.scripts]
-'xtr_estimator.plot_xtr' = "xtr_estimator.main:main"
+xtr_estimator = "xtr_estimator.cli:main"
 
 [tool.setuptools]
-packages = ["xtr_estimator"]
+packages = ["xtr_estimator", "xtr_estimator.diffmap"]
 
 
 [tool.ruff.lint.per-file-ignores]

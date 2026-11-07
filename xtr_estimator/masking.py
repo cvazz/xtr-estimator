@@ -7,7 +7,8 @@ from scipy.ndimage import convolve
 
 from meteor import rsmap
 from .logger import setup_logger
-from .configuration import Settings, MaskingSettings
+from .config import MaskingSettings
+from .utils import map_to_array
 
 logger = setup_logger()
 
@@ -248,7 +249,7 @@ def positive_density_blocking(
     return mask_np
 
 
-def make_inclusion_mask(diffmap: rsmap.Map, map_dark: rsmap.Map, config: Settings | dict):
+def make_inclusion_mask(diffmap: rsmap.Map, map_dark: rsmap.Map, config: dict):
     """_summary_
 
     Parameters
@@ -298,13 +299,34 @@ def make_inclusion_mask(diffmap: rsmap.Map, map_dark: rsmap.Map, config: Setting
             pdbloc_dark=config["input_files"]["pdb_dark"],
         )
     except ValueError as e:
-        logger.error("Error in make_inclusion_mask: " + str(e))
-        logger.error(f"{np.min(map_dark.compute_dHKL())=}")
-        logger.error(f"{np.min(diffmap.compute_dHKL())=}")
-        logger.error(f"{config=}")
+        logger.error(
+            "make_inclusion_mask failed (%s); dark dmin=%.3f, diffmap dmin=%.3f",
+            e,
+            float(np.min(map_dark.compute_dHKL())),
+            float(np.min(diffmap.compute_dHKL())),
+        )
+        raise e
 
-        raise
+def build_mask_stats(rows: list[dict], base_count: int, final_count: int) -> dict:
+    """JSON-native mask-exclusion statistics (values only, no formatting)."""
+    base_count, final_count = int(base_count), int(final_count)
+    return {
+        "base_voxels": base_count,
+        "final_voxels": final_count,
+        "total_excluded": base_count - final_count,
+        "share_kept": (final_count / base_count) if base_count else None,
+        "steps": [
+            {"name": str(r["name"]), "option": str(r["option"]),
+             "excluded": int(r["excluded"])}
+            for r in rows
+        ],
+    }
 
+def add_stat_row(
+    rows: list[dict], name: str, key: str, excluded: int = 0
+) -> None:
+    """Add a row to the mask-exclusion statistics table."""
+    rows.append({"name": name, "option": key, "excluded": int(excluded)})
 
 def make_inclusion_mask_real(
     diffmap: rsmap.Map,
@@ -328,58 +350,45 @@ def make_inclusion_mask_real(
     sigma = masking_config["sigma"]
 
     all_neg_blobs = calculate_all_pos_blobs(-diffmap_np, sigma=sigma)
+    exclusion_rows: list[dict] = []
 
-    ### Impose minimum blob size ###
+    
+    threshold = np.std(-diffmap_np - diffmap_np.mean()) * sigma
+
+    # Create masks for positive and negative blobs
+    original_number_neg_voxels = np.sum(-diffmap_np >= threshold)
+    # original_number_neg_voxels = np.sum(-diffmap_np>sigma)
     mask_np = minimum_blob_size(
         all_neg_blobs, masking_config["min_blob_size"], diffmap.cell  # type: ignore
     )
-    base_mask_voxels = int(np.sum(mask_np))
-    exclusion_rows: list[dict] = []
-
+    option = "min_blob_size"
+    pos_dens_name = "Positive density neighborhood blocking"
+    pos_dens_val= original_number_neg_voxels - int(np.sum(mask_np))
+    add_stat_row(exclusion_rows,name=pos_dens_name,key=option,excluded=pos_dens_val)
+        
+    option = "blocking_radius, blocking_percentile"
+    name = "Positive density neighborhood blocking"
     before_blocking = int(np.sum(mask_np))
     mask_np = positive_density_blocking(diffmap, mask_np, masking_config, map_sampling)
-    exclusion_rows.append(
-        {
-            "name": "Positive density neighborhood blocking",
-            "option": "blocking_radius, blocking_percentile",
-            "excluded": before_blocking - int(np.sum(mask_np)),
-        }
-    )
+    add_stat_row(exclusion_rows,name=name,key=option, excluded= before_blocking - int(np.sum(mask_np)),)
 
-    if masking_config["exclude_solvent"]:
+    option = "exclude_solvent"
+    add_stat_row(exclusion_rows,name="Solvent exclusion",key=option)
+    if masking_config[option]:
         before_solvent = int(np.sum(mask_np))
         only_solvent = support_from_masker(
             pdbloc_dark, mask_np.shape, gemmi.AtomicRadiiSet.Cctbx
         )
         solvent_mask = ~only_solvent
-        excluded_by_solvent = np.logical_and(mask_np, only_solvent)
-        log_text = f"Excluding an addtional {np.sum(excluded_by_solvent)} voxels from mask due to being in solvent"
-        log_text += " (deactivate via 'exclude_solvent' parameter)"
-        logger.debug(log_text)
         mask_np = np.logical_and.reduce([mask_np, solvent_mask])
-        exclusion_rows.append(
-            {
-                "name": "Solvent exclusion",
-                "option": "exclude_solvent",
-                "excluded": before_solvent - int(np.sum(mask_np)),
-            }
-        )
+        exclusion_rows[-1]["excluded"] = before_solvent - int(np.sum(mask_np))
 
-    else:
-        log_text = "Solvent blocking deactivated."
-        log_text += " (activate via 'exclude_solvent' parameter)"
-        logger.debug(log_text)
-        exclusion_rows.append(
-            {
-                "name": "Solvent exclusion",
-                "option": "exclude_solvent",
-                "excluded": 0,
-            }
-        )
 
-    if dark_size_std_threshold:
+    option = "dark_size_threshold"
+    add_stat_row(exclusion_rows,name="Dark-map threshold filter",key=option)
+    if masking_config[option]:
         mask_total_before = np.sum(mask_np)
-        map_dark_np = map_dark.to_3d_numpy_map(map_sampling=map_sampling)
+        map_dark_np = map_to_array(map_dark, diffmap_np.shape) 
         mask_np = np.logical_and(mask_np, map_dark_np > dark_size_std_threshold)
         number_negative_darks = mask_total_before - np.sum(mask_np)
         log_text = ""
@@ -388,16 +397,10 @@ def make_inclusion_mask_real(
         log_text += "* sigma (deactivate via 'exclude_negative_dark' parameter)"
         if number_negative_darks:
             logger.debug(log_text)
-        exclusion_rows.append(
-            {
-                "name": "Dark-map threshold filter",
-                "option": "dark_size_threshold",
-                "excluded": int(number_negative_darks),
-            }
-        )
+        exclusion_rows[-1]["excluded"] = int(number_negative_darks)
     else:
         mask_total_before = np.sum(mask_np)
-        map_dark_np = map_dark.to_3d_numpy_map(map_sampling=map_sampling)
+        map_dark_np = map_to_array(map_dark, diffmap_np.shape) 
         map_dark_threshold = 0
         mask_np = np.logical_and(mask_np, map_dark_np > map_dark_threshold)
         number_negative_darks = mask_total_before - np.sum(mask_np)
@@ -409,38 +412,22 @@ def make_inclusion_mask_real(
         log_text += " (deactivate via 'exclude_negative_dark' parameter)"
         if number_negative_darks:
             logger.debug(log_text)
-        exclusion_rows.append(
-            {
-                "name": "Dark-map threshold filter",
-                "option": "dark_size_threshold",
-                "excluded": int(number_negative_darks),
-            }
-        )
+        exclusion_rows[-1]["excluded"] = int(number_negative_darks)
 
-    if masking_config["exclude_positive_diffmap"]:
+    option = "exclude_positive_diffmap"
+    add_stat_row(exclusion_rows,name="Positive diffmap exclusion",key=option)
+    if masking_config[option]:
         before_positive = int(np.sum(mask_np))
         log_text = ""
         log_text += "Excluding voxels with positive difference density from mask"
         log_text += " (activate via 'exclude_positive_diffmap' parameter)"
         logger.debug(log_text)
         mask_np = np.logical_and(mask_np, diffmap_np < 0)
-        exclusion_rows.append(
-            {
-                "name": "Positive diffmap exclusion",
-                "option": "exclude_positive_diffmap",
-                "excluded": before_positive - int(np.sum(mask_np)),
-            }
-        )
-    else:
-        exclusion_rows.append(
-            {
-                "name": "Positive diffmap exclusion",
-                "option": "exclude_positive_diffmap",
-                "excluded": 0,
-            }
-        )
+        exclusion_rows[-1]['excluded'] = before_positive - int(np.sum(mask_np))
 
-    if masking_config["exclude_large_occupancy_outliers"]:
+    option = "exclude_large_occupancy_outliers"
+    add_stat_row(exclusion_rows,name="Large occupancy outlier exclusion",key=option)
+    if masking_config[option]:
         map_dark_np = map_dark.to_3d_numpy_map(map_sampling=map_sampling)
         mask_np_before = np.sum(mask_np)
         outliers = (
@@ -452,33 +439,19 @@ def make_inclusion_mask_real(
         log_text += f" most negative voxel excluded: {-diffmap_np[~outliers].min():.3f}"
         log_text += " (activate via 'exclude_large_occupancy_outliers' parameter)"
         logger.debug(log_text)
-        exclusion_rows.append(
-            {
-                "name": "Large occupancy outlier exclusion",
-                "option": "exclude_large_occupancy_outliers",
-                "excluded": int(mask_np_before - np.sum(mask_np)),
-            }
-        )
-    else:
-        exclusion_rows.append(
-            {
-                "name": "Large occupancy outlier exclusion",
-                "option": "exclude_large_occupancy_outliers",
-                "excluded": 0,
-            }
-        )
+
+        exclusion_rows[-1]['excluded'] = int(mask_np_before - np.sum(mask_np))
 
     final_voxels = int(np.sum(mask_np))
-    total_excluded = base_mask_voxels - final_voxels
-    header = (
-        "Mask exclusion overview "
-        f"(base voxels after min_blob_size: {base_mask_voxels}, \n"
-        f"final included: {final_voxels}, total excluded: {total_excluded}"
-        f"share kept: {final_voxels / base_mask_voxels:.1%}"
-        ")"
-    )
-    table = _format_exclusion_overview_table(exclusion_rows, base_mask_voxels)
-    logger.info("\n" + header + "\n" + table)
+    mask_stats = build_mask_stats(exclusion_rows, original_number_neg_voxels, final_voxels)
 
-    # mask_ccp4 =
-    return mask_np
+    header = (
+        f"Mask exclusion overview — base {mask_stats['base_voxels']}, "
+        f"kept {mask_stats['final_voxels']} ({mask_stats['share_kept']:.1%}), "
+        f"excluded {mask_stats['total_excluded']}"
+    )
+    table = _format_exclusion_overview_table(mask_stats["steps"], mask_stats["base_voxels"])
+    logger.debug("%s\n%s", header, table)
+
+    return (mask_np, mask_stats) if masking_config.return_stats else mask_np
+

@@ -8,7 +8,7 @@ import gemmi
 import numpy as np
 from itertools import combinations
 
-from xtr_estimator.xtr_maps import find_rfree_column
+from xtr_estimator.extrapolate import find_rfree_column
 
 # Setup basic logging
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
